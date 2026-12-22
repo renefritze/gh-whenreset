@@ -3,19 +3,31 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # Weekly rebuild to catch breakage from new runner images and Python releases.
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   whenreset:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep push/PR CI deterministic; avoid breakage from newly released Python majors/minors.
+        # Scheduled and manual rebuilds additionally test the latest stable Python.
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.13", "3.x"]' || '["3.13"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          # Keep CI deterministic; avoid breakage from newly released Python majors/minors.
-          python-version: '3.13'
+          python-version: ${{ matrix.python-version }}
 
       - name: Install test dependencies
-        run: python -m pip install --upgrade pip pytest
+        run: python -m pip install -r requirements-dev.txt
 
       - name: Run pytest unit tests
         run: python -m pytest -q
@@ -23,17 +35,17 @@ jobs:
       - name: Ensure script is executable
         run: chmod +x gh-whenreset
 
-      - name: Default mode picks latest exhausted bucket
+      - name: Default mode lists not-full buckets
         run: |
           output="$(./gh-whenreset --tz UTC < fixtures/exhausted.json)"
           echo "$output"
-          echo "$output" | grep -q $'\\tgraphql\\t'
-          echo "$output" | grep -Eq '(in [0-9]+(s|min|h|d)|[0-9]+(s|min|h|d) ago)$'
+          echo "$output" | grep -q '  graphql  '
+          echo "$output" | grep -Eq '(in [0-9]+(s|min|h|d)|[0-9]+(s|min|h|d) ago)( \([0-9.]+% remaining\))?$'
 
-      - name: Default mode exits 2 when no exhausted bucket exists
+      - name: Default mode exits 2 when all buckets are full
         run: |
           set +e
-          ./gh-whenreset < fixtures/no_exhausted.json >/tmp/out.txt 2>/tmp/err.txt
+          ./gh-whenreset < fixtures/all_full.json >/tmp/out.txt 2>/tmp/err.txt
           code=$?
           set -e
           test "$code" -eq 2
@@ -43,5 +55,5 @@ jobs:
         run: |
           output="$(./gh-whenreset --all --tz UTC < fixtures/no_exhausted.json)"
           echo "$output"
-          echo "$output" | grep -q $'\\tsearch\\t'
-          echo "$output" | grep -Eq '(in [0-9]+(s|min|h|d)|[0-9]+(s|min|h|d) ago)$'
+          echo "$output" | grep -q '  search  '
+          echo "$output" | grep -Eq '(in [0-9]+(s|min|h|d)|[0-9]+(s|min|h|d) ago)( \([0-9.]+% remaining\))?$'
