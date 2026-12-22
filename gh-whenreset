@@ -4,12 +4,14 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 EXIT_ERROR = 1
 EXIT_NO_MATCH = 2
+EXIT_INTERRUPTED = 130
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -33,6 +35,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--tz",
         metavar="IANA_NAME",
         help="IANA timezone name (e.g. America/New_York). Defaults to system local timezone.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--json",
+        action="store_true",
+        help="Print matching buckets as a JSON array.",
+    )
+    mode.add_argument(
+        "--wait",
+        metavar="BUCKET",
+        help="Sleep until BUCKET (e.g. core or graphql) resets. Returns at once if it is full.",
     )
     return parser
 
@@ -156,9 +169,51 @@ def format_local_display_time(local_dt: datetime, now_local_dt: datetime) -> str
     return local_dt.strftime("%H:%M")
 
 
+def bucket_as_json(name: str, remaining: int, limit: int | None, reset: int, tz, now_epoch: int) -> dict:
+    return {
+        "name": name,
+        "limit": limit,
+        "remaining": remaining,
+        "reset": reset,
+        "reset_at": datetime.fromtimestamp(reset, tz=tz).isoformat(),
+        "seconds_until_reset": max(0, reset - now_epoch),
+    }
+
+
+def sleep_until(epoch: int) -> None:
+    # Sleep in short steps so that a suspended machine or adjusted clock cannot cause a large overshoot.
+    while (seconds := epoch - time.time()) > 0:
+        time.sleep(min(seconds, 30))
+
+
+def wait_for_bucket(resources: dict, bucket_name: str, tz) -> int:
+    buckets = {bucket[0]: bucket for bucket in considered_buckets(resources, include_all=True)}
+    if bucket_name not in buckets:
+        known = ", ".join(sorted(buckets)) or "none"
+        print(f"Unknown bucket: {bucket_name} (available: {known})", file=sys.stderr)
+        return EXIT_ERROR
+
+    _name, remaining, limit, reset = buckets[bucket_name]
+    now_local_dt = datetime.now(tz=tz)
+    seconds = reset - int(now_local_dt.timestamp())
+    if seconds <= 0 or (isinstance(limit, int) and remaining >= limit):
+        return 0
+
+    display_time = format_local_display_time(datetime.fromtimestamp(reset, tz=tz), now_local_dt)
+    print(f"Waiting for {bucket_name} to reset at {display_time} ({format_relative(seconds)}).", file=sys.stderr)
+    try:
+        # One extra second avoids racing the server at the exact reset time.
+        sleep_until(reset + 1)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    return 0
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.wait is not None and args.all:
+        parser.error("argument --all: not allowed with argument --wait")
 
     tz = resolve_timezone(args.tz)
     payload = load_payload()
@@ -168,15 +223,24 @@ def main() -> int:
         print("Input JSON is missing object field: resources", file=sys.stderr)
         return EXIT_ERROR
 
+    if args.wait is not None:
+        return wait_for_bucket(resources, args.wait, tz)
+
     matches = sorted(considered_buckets(resources, include_all=args.all), key=lambda item: item[3])
     if not matches:
+        if args.json:
+            print("[]")
         criterion = "all buckets" if args.all else "not-full buckets (remaining < limit)"
         print(f"No rate limit buckets matched: {criterion}.", file=sys.stderr)
         return EXIT_NO_MATCH
 
-    bucket_width = max(len(bucket_name) for bucket_name, _remaining, _limit, _reset in matches)
     now_local_dt = datetime.now(tz=tz)
     now_epoch = int(now_local_dt.timestamp())
+    if args.json:
+        print(json.dumps([bucket_as_json(*match, tz, now_epoch) for match in matches], indent=2))
+        return 0
+
+    bucket_width = max(len(bucket_name) for bucket_name, _remaining, _limit, _reset in matches)
     for bucket_name, remaining, limit, reset in matches:
         local_dt = datetime.fromtimestamp(reset, tz=tz)
         display_time = format_local_display_time(local_dt, now_local_dt)

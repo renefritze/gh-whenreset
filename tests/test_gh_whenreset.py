@@ -269,3 +269,96 @@ def test_main_missing_resources_exits_1(mod, monkeypatch, capsys):
     assert code == mod.EXIT_ERROR
     assert out == ""
     assert "missing object field: resources" in err
+
+
+def test_main_json(mod, monkeypatch, capsys):
+    payload = {
+        "resources": {
+            "search": {"limit": 30, "remaining": 1, "reset": 1700000200},
+            "graphql": {"limit": 5000, "remaining": 0, "reset": 1700000100},
+            "core": {"limit": 5000, "remaining": 5000, "reset": 1700000000},
+        }
+    }
+    code, out, err = run_main(mod, monkeypatch, capsys, payload, "--json", "--tz", "UTC")
+    assert code == 0
+    assert err == ""
+    data = json.loads(out)
+    assert [bucket["name"] for bucket in data] == ["graphql", "search"]
+    assert data[0] == {
+        "name": "graphql",
+        "limit": 5000,
+        "remaining": 0,
+        "reset": 1700000100,
+        "reset_at": "2023-11-14T22:15:00+00:00",
+        "seconds_until_reset": 0,
+    }
+
+
+def test_main_json_no_match_prints_empty_array(mod, monkeypatch, capsys):
+    code, out, err = run_main(mod, monkeypatch, capsys, {"resources": {}}, "--json")
+    assert code == mod.EXIT_NO_MATCH
+    assert json.loads(out) == []
+    assert "No rate limit buckets matched" in err
+
+
+@pytest.fixture
+def clock(mod, monkeypatch):
+    """Replace time.time/time.sleep with a fake clock that starts at the current time."""
+
+    class Clock:
+        now = float(int(datetime.now().timestamp()))
+
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+    fake = Clock()
+    fake.sleeps = []
+    monkeypatch.setattr(mod.time, "time", lambda: fake.now)
+    monkeypatch.setattr(mod.time, "sleep", fake.sleep)
+    return fake
+
+
+def test_main_wait_sleeps_until_reset(mod, monkeypatch, capsys, clock):
+    reset = int(clock.now) + 600
+    payload = {"resources": {"graphql": {"limit": 5000, "remaining": 10, "reset": reset}}}
+    code, out, err = run_main(mod, monkeypatch, capsys, payload, "--wait", "graphql", "--tz", "UTC")
+    assert code == 0
+    assert out == ""
+    assert "Waiting for graphql to reset at" in err
+    assert clock.now == reset + 1
+    assert max(clock.sleeps) <= 30
+
+
+@pytest.mark.parametrize("remaining,offset", [(5000, 600), (0, -5)])
+def test_main_wait_returns_at_once_when_full_or_already_reset(
+    mod, monkeypatch, capsys, clock, remaining, offset
+):
+    bucket = {"limit": 5000, "remaining": remaining, "reset": int(clock.now) + offset}
+    code, out, err = run_main(mod, monkeypatch, capsys, {"resources": {"core": bucket}}, "--wait", "core")
+    assert (code, out, err) == (0, "", "")
+    assert clock.sleeps == []
+
+
+def test_main_wait_unknown_bucket_exits_1(mod, monkeypatch, capsys):
+    payload = {"resources": {"core": {"limit": 1, "remaining": 0, "reset": 1}}}
+    code, out, err = run_main(mod, monkeypatch, capsys, payload, "--wait", "nope")
+    assert code == mod.EXIT_ERROR
+    assert "Unknown bucket: nope (available: core)" in err
+
+
+def test_main_wait_interrupted(mod, monkeypatch, capsys, clock):
+    def interrupt(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod.time, "sleep", interrupt)
+    payload = {"resources": {"core": {"limit": 1, "remaining": 0, "reset": int(clock.now) + 600}}}
+    code, _out, _err = run_main(mod, monkeypatch, capsys, payload, "--wait", "core")
+    assert code == mod.EXIT_INTERRUPTED
+
+
+@pytest.mark.parametrize("other", ["--all", "--json"])
+def test_main_wait_rejects_other_modes(mod, monkeypatch, capsys, other):
+    with pytest.raises(SystemExit) as exc:
+        run_main(mod, monkeypatch, capsys, {"resources": {}}, "--wait", "core", other)
+    assert exc.value.code == mod.EXIT_ERROR
