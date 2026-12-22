@@ -8,11 +8,19 @@ from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+EXIT_ERROR = 1
 EXIT_NO_MATCH = 2
 
 
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str):
+        # argparse exits with 2 by default, which is reserved for "no bucket matched".
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = ArgumentParser(
         prog="gh-whenreset",
         description="Print local reset timestamps from gh api /rate_limit JSON input.",
     )
@@ -35,21 +43,21 @@ def resolve_timezone(tz_name: str | None):
 
     try:
         return ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         print(f"Invalid timezone: {tz_name}", file=sys.stderr)
-        sys.exit(EXIT_NO_MATCH)
+        sys.exit(EXIT_ERROR)
 
 
-def load_input() -> dict:
+def load_input(text: str) -> dict:
     try:
-        data = json.load(sys.stdin)
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
         print(f"Failed to parse JSON from stdin: {exc}", file=sys.stderr)
-        sys.exit(EXIT_NO_MATCH)
+        sys.exit(EXIT_ERROR)
 
     if not isinstance(data, dict):
         print("Input JSON must be an object.", file=sys.stderr)
-        sys.exit(EXIT_NO_MATCH)
+        sys.exit(EXIT_ERROR)
     return data
 
 
@@ -63,29 +71,33 @@ def load_from_gh_api() -> dict:
         )
     except FileNotFoundError:
         print("Could not execute 'gh'. Ensure GitHub CLI is installed and on PATH.", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
 
     if result.returncode != 0:
         err = result.stderr.strip() or "gh api /rate_limit failed."
         print(err, file=sys.stderr)
-        sys.exit(result.returncode or 1)
+        sys.exit(EXIT_ERROR)
 
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         print(f"Failed to parse JSON from gh api /rate_limit output: {exc}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
 
     if not isinstance(data, dict):
         print("gh api /rate_limit returned non-object JSON.", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
     return data
 
 
 def load_payload() -> dict:
-    if sys.stdin.isatty():
+    # stdin is None when the caller closed it, and empty in cron jobs, CI, etc.
+    if sys.stdin is None or sys.stdin.isatty():
         return load_from_gh_api()
-    return load_input()
+    text = sys.stdin.read()
+    if not text.strip():
+        return load_from_gh_api()
+    return load_input(text)
 
 
 def considered_buckets(resources: dict, include_all: bool):
@@ -154,7 +166,7 @@ def main() -> int:
     resources = payload.get("resources")
     if not isinstance(resources, dict):
         print("Input JSON is missing object field: resources", file=sys.stderr)
-        return EXIT_NO_MATCH
+        return EXIT_ERROR
 
     matches = sorted(considered_buckets(resources, include_all=args.all), key=lambda item: item[3])
     if not matches:
