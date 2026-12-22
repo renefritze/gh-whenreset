@@ -27,6 +27,11 @@ Exit status:
 
 Messages for `1` and `2` go to stderr.
 
+## Requirements
+
+- [GitHub CLI](https://cli.github.com/)
+- Python 3.13 or newer, available as `python3`
+
 ## Install
 
 From a local clone:
@@ -66,3 +71,7 @@ Use pre-fetched JSON from stdin:
 ```bash
 gh api /rate_limit | gh whenreset
 ```
+
+## License
+
+[MIT](LICENSE)
