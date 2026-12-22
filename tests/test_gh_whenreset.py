@@ -1,6 +1,7 @@
 import io
 import json
 import re
+import subprocess
 import sys
 from datetime import datetime
 from importlib.machinery import SourceFileLoader
@@ -95,27 +96,24 @@ def test_considered_buckets_all_includes_all_valid(mod):
     ]
 
 
-def test_load_input_valid_json_object(mod, monkeypatch):
+def test_load_input_valid_json_object(mod):
     payload = {"resources": {"core": {"remaining": 0, "reset": 1}}}
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    assert mod.load_input() == payload
+    assert mod.load_input(json.dumps(payload)) == payload
 
 
-def test_load_input_invalid_json_exits_2(mod, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("not-json"))
+def test_load_input_invalid_json_exits_1(mod, capsys):
     with pytest.raises(SystemExit) as exc:
-        mod.load_input()
+        mod.load_input("not-json")
 
-    assert exc.value.code == mod.EXIT_NO_MATCH
+    assert exc.value.code == mod.EXIT_ERROR
     assert "Failed to parse JSON from stdin" in capsys.readouterr().err
 
 
-def test_load_input_non_object_exits_2(mod, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("[]"))
+def test_load_input_non_object_exits_1(mod, capsys):
     with pytest.raises(SystemExit) as exc:
-        mod.load_input()
+        mod.load_input("[]")
 
-    assert exc.value.code == mod.EXIT_NO_MATCH
+    assert exc.value.code == mod.EXIT_ERROR
     assert "Input JSON must be an object" in capsys.readouterr().err
 
 
@@ -135,17 +133,43 @@ def test_load_payload_uses_gh_api_when_stdin_is_tty(mod, monkeypatch):
 
 def test_load_payload_uses_stdin_when_not_tty(mod, monkeypatch):
     expected = {"resources": {"search": {"remaining": 1, "reset": 2}}}
-    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
-    monkeypatch.setattr(mod, "load_input", lambda: expected)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(expected)))
     assert mod.load_payload() == expected
 
 
-def test_resolve_timezone_invalid_exits_2(mod, capsys):
-    with pytest.raises(SystemExit) as exc:
-        mod.resolve_timezone("No/Such_TZ")
+@pytest.mark.parametrize("stdin", [None, io.StringIO(""), io.StringIO("\n")])
+def test_load_payload_uses_gh_api_when_stdin_is_empty(mod, monkeypatch, stdin):
+    expected = {"resources": {}}
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(mod, "load_from_gh_api", lambda: expected)
+    assert mod.load_payload() == expected
 
-    assert exc.value.code == mod.EXIT_NO_MATCH
-    assert "Invalid timezone: No/Such_TZ" in capsys.readouterr().err
+
+def test_load_from_gh_api_failure_exits_1(mod, monkeypatch, capsys):
+    result = subprocess.CompletedProcess([], 2, stdout="", stderr="boom")
+    monkeypatch.setattr(mod.subprocess, "run", lambda *args, **kwargs: result)
+    with pytest.raises(SystemExit) as exc:
+        mod.load_from_gh_api()
+
+    assert exc.value.code == mod.EXIT_ERROR
+    assert "boom" in capsys.readouterr().err
+
+
+def test_usage_error_exits_1(mod, capsys):
+    with pytest.raises(SystemExit) as exc:
+        mod.build_parser().parse_args(["--bogus"])
+
+    assert exc.value.code == mod.EXIT_ERROR
+    assert "unrecognized arguments: --bogus" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tz_name", ["No/Such_TZ", "../x", "/etc/passwd", "America", ""])
+def test_resolve_timezone_invalid_exits_1(mod, capsys, tz_name):
+    with pytest.raises(SystemExit) as exc:
+        mod.resolve_timezone(tz_name)
+
+    assert exc.value.code == mod.EXIT_ERROR
+    assert f"Invalid timezone: {tz_name}" in capsys.readouterr().err
 
 
 def run_main(mod, monkeypatch, capsys, payload, *args):
@@ -240,8 +264,8 @@ def test_main_no_not_full_bucket_exits_2(mod, monkeypatch, capsys):
     assert "No rate limit buckets matched" in err
 
 
-def test_main_missing_resources_exits_2(mod, monkeypatch, capsys):
+def test_main_missing_resources_exits_1(mod, monkeypatch, capsys):
     code, out, err = run_main(mod, monkeypatch, capsys, {"rate": {}}, "--tz", "UTC")
-    assert code == mod.EXIT_NO_MATCH
+    assert code == mod.EXIT_ERROR
     assert out == ""
     assert "missing object field: resources" in err

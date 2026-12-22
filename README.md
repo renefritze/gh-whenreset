@@ -7,7 +7,7 @@ Repository: https://github.com/renefritze/gh-whenreset
 
 - Input source:
   - If stdin is piped, reads `gh api /rate_limit` JSON from stdin.
-  - If stdin is interactive, runs `gh api /rate_limit` automatically.
+  - If stdin is interactive or empty (for example in cron jobs), runs `gh api /rate_limit` automatically.
 - Default filter: only not-full buckets are considered (`remaining < limit`).
 - `--all`: consider all buckets instead.
 - `--tz IANA_NAME`: override output timezone (for example `UTC` or `America/New_York`).
@@ -19,7 +19,13 @@ Output format (one line per matching bucket, sorted by reset time):
 - Example relative time: `in 10min`
 - If a bucket is not exceeded (`remaining > 0`) and has a valid `limit`, the relative field includes `(<percent>% remaining)`.
 
-If no buckets match the chosen criteria, the command exits with status `2` and prints a clear message to stderr.
+Exit status:
+
+- `0`: at least one bucket matched.
+- `1`: something went wrong (bad option, timezone or input, or `gh api` failed).
+- `2`: no bucket matched; by default this means all rate limits are full.
+
+Messages for `1` and `2` go to stderr.
 
 ## Install
 
